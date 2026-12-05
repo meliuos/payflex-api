@@ -1,0 +1,4 @@
+customer_id,full_name,email,card_number,expiry
+C-2041,Jean Dupont,jean.dupont@example.com,4000 0566 5566 5556,09/28
+C-2042,Leila Ben Salah,leila.bensalah@example.com,5200 8282 8282 8210,03/29
+C-2043,Marc Petit,marc.petit@example.com,4000 0025 0000 3155,11/27
