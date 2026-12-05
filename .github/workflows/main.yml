@@ -48,7 +48,10 @@ jobs:
       - name: Scanner le code source, la configuration et l'historique Git
         run: |
           mkdir -p reports
+          # --log-opts : seul l'historique de la branche courante est analyse. Par defaut Gitleaks
+          # lit "git log --all" et signalerait les fuites des autres branches recuperees (fetch-depth: 0).
           gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner \
+            --log-opts="--full-history HEAD" \
             --report-format json --report-path reports/gitleaks-source.json --exit-code 0
       - name: Quality Gate - Taux de confidentialité (code & config)
         run: node scripts/quality-gate.js confidentiality-source
