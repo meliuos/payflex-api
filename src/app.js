@@ -5,6 +5,7 @@ const { ApiError } = require('./errors');
 const { logger } = require('./logger');
 const accounts = require('./services/accountService');
 const payments = require('./services/paymentService');
+const statements = require('./services/statementService');
 const { version } = require('../package.json');
 
 function createApp() {
@@ -38,6 +39,13 @@ function createApp() {
   app.get('/api/accounts/:id/transactions', (req, res) => {
     const items = accounts.listTransactions(req.params.id);
     res.json({ accountId: req.params.id, count: items.length, items });
+  });
+
+  // Releve mensuel (JSON ou CSV) - v1.2
+  app.get('/api/accounts/:id/statement', (req, res) => {
+    const statement = statements.buildStatement(req.params.id, req.query.period);
+    if (req.query.format === 'csv') return res.type('text/csv').send(statements.toCsv(statement));
+    return res.json(statement);
   });
 
   app.post('/api/payments', async (req, res) => {
