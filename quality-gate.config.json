@@ -1,0 +1,22 @@
+{
+  "coverage": {
+    "metric": "lines",
+    "targetPct": 80,
+    "criticalBelowPct": 70
+  },
+  "codeQuality": {
+    "maxBlockerOrCriticalBugs": 0,
+    "maxVulnerabilities": 0,
+    "codeSmellsWarningAbove": 0
+  },
+  "performance": {
+    "p95TargetMs": 200,
+    "p95CriticalMs": 500,
+    "errorRateTargetPct": 1,
+    "errorRateCriticalPct": 2
+  },
+  "confidentiality": {
+    "maxLeaksTolerated": 0,
+    "requiredScorePct": 100
+  }
+}

@@ -1,0 +1,9 @@
+node_modules
+coverage
+reports
+tests
+scripts
+.git
+.github
+.scannerwork
+*.md

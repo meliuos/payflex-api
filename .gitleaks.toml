@@ -1,0 +1,57 @@
+title = "PayFlex API - regles de confidentialite"
+
+# Regles par defaut de Gitleaks (AWS, GitHub, Stripe, cles privees, JWT, generic-api-key, ...)
+[extend]
+useDefault = true
+
+# --- Regles specifiques au contexte financier de PayFlex -----------------------
+
+[[rules]]
+id = "credit-card-pan"
+description = "Numero de carte bancaire (PAN Visa / Mastercard) en clair - donnee PII soumise a PCI-DSS"
+regex = '''\b(?:4\d{3}|5[1-5]\d{2})[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b'''
+tags = ["pii", "pci-dss"]
+
+  # Numeros de test publics des reseaux, utilises par les tests automatises
+  [[rules.allowlists]]
+  description = "Cartes de test officielles (non reelles)"
+  regexes = [
+    '''4111[ -]?1111[ -]?1111[ -]?111[12]''',
+    '''4242[ -]?4242[ -]?4242[ -]?4242''',
+    '''5555[ -]?5555[ -]?5555[ -]?4444''',
+  ]
+
+[[rules]]
+id = "connection-string-password"
+description = "Mot de passe dans une chaine de connexion (base de donnees, broker)"
+regex = '''(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?)://[^:\s/@]+:([^@\s]{4,})@'''
+secretGroup = 1
+tags = ["password"]
+
+[[rules]]
+id = "payflex-gateway-secret"
+description = "Cle secrete de la passerelle de paiement PayFlex"
+regex = '''\bpfx_(?:live|test)_[A-Za-z0-9]{24,}\b'''
+keywords = ["pfx_"]
+tags = ["api-key"]
+
+[[rules]]
+id = "hardcoded-password"
+description = "Mot de passe code en dur dans un fichier de configuration"
+regex = '''(?i)\b[\w.-]*(?:password|passwd|pwd)[\w.-]*\s*[:=]\s*["']?([^\s"'$]{8,})["']?'''
+secretGroup = 1
+entropy = 2.5
+keywords = ["password", "passwd", "pwd"]
+tags = ["password"]
+
+  [[rules.allowlists]]
+  description = "References a des variables / secrets CI et valeurs deja masquees, pas des secrets"
+  regexes = ['''\$\{\{''', '''process\.env''', '''\$\{?[A-Z_]+''']
+  stopwords = ["REDACTED"]
+
+[[allowlists]]
+description = "Fichiers generes ou non pertinents"
+paths = [
+  '''(^|/)\.gitleaks\.toml$''',
+  '''(^|/)package-lock\.json$''',
+]

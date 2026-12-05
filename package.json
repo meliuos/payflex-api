@@ -1,0 +1,27 @@
+{
+  "name": "payflex-api",
+  "version": "1.0.0",
+  "description": "PayFlex API - API REST de services financiers, support du TP CI/CD intelligent (Quality Gate, confidentialite, performance)",
+  "main": "src/server.js",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "jest",
+    "test:unit": "jest --ci --coverage",
+    "test:integration": "newman run tests/integration/payflex.postman_collection.json -e tests/integration/ci.postman_environment.json --reporters cli,junit,json --reporter-junit-export reports/newman-junit.xml --reporter-json-export reports/newman.json",
+    "test:perf": "k6 run tests/performance/load-test.js",
+    "gate": "node scripts/quality-gate.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "jest": "^30.5.2",
+    "newman": "^6.2.3",
+    "supertest": "^7.3.2"
+  }
+}

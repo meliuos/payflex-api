@@ -1,0 +1,308 @@
+# =============================================================================
+#  PayFlex API - Pipeline CI/CD intelligent
+#  Tests multi-niveaux + Quality Gate + taux de confidentialite + fail fast
+#
+#  Chaque job se termine par une etape "Quality Gate" (scripts/quality-gate.js) :
+#    PASS / WARNING  -> le job reussit, le pipeline continue (WARNING = annotation)
+#    CRITICAL        -> le job echoue ; grace a "needs", tous les jobs suivants
+#                       sont annules et le deploiement n'a pas lieu (fail fast)
+#  Le job "report" s'execute toujours et classe les erreurs (critiques / non critiques)
+#  puis produit le rapport d'incident en cas de blocage.
+# =============================================================================
+name: PayFlex CI/CD
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+  GITLEAKS_VERSION: '8.30.1'
+  K6_VERSION: '2.4.0'
+  IMAGE: payflex-api:${{ github.sha }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  secret-scan:
+    name: 1. Confidentialité (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # historique complet : un secret supprime reste une fuite
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Installer Gitleaks
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | sudo tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+      - name: Scanner le code source, la configuration et l'historique Git
+        run: |
+          mkdir -p reports
+          gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner \
+            --report-format json --report-path reports/gitleaks-source.json --exit-code 0
+      - name: Quality Gate - Taux de confidentialité (code & config)
+        run: node scripts/quality-gate.js confidentiality-source
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-secret-scan
+          path: reports/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  unit-tests:
+    name: 2. Tests unitaires + couverture
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Tests unitaires Jest + rapport de couverture
+        # Le code de sortie de Jest est evalue par le Quality Gate juste apres
+        run: |
+          mkdir -p reports
+          npx jest --ci --coverage --json --outputFile=reports/jest-results.json || echo "Jest a signalé des échecs (évalués par le Quality Gate)"
+      - name: Quality Gate - Tests unitaires (non-régression)
+        run: node scripts/quality-gate.js unit-tests
+      - name: Quality Gate - Couverture de code
+        run: node scripts/quality-gate.js coverage
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-unit-tests
+          path: reports/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  sonarqube:
+    name: 3. SonarQube (analyse statique)
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    services:
+      sonarqube:
+        image: sonarqube:community
+        ports:
+          - 9000:9000
+        env:
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage
+          path: coverage
+      - name: Attendre SonarQube et générer un token d'analyse
+        run: node scripts/sonar.js setup
+      - name: Analyse SonarScanner (bugs, vulnérabilités, code smells, dette)
+        run: |
+          docker run --rm --network host \
+            -e SONAR_HOST_URL=http://localhost:9000 -e SONAR_TOKEN="$SONAR_TOKEN" \
+            -v "$PWD:/usr/src" sonarsource/sonar-scanner-cli:latest
+      - name: Collecter les métriques SonarQube
+        run: node scripts/sonar.js collect
+      - name: Quality Gate - Bugs / Code smells
+        run: node scripts/quality-gate.js sonar
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-sonarqube
+          path: reports/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  build:
+    name: 4. Build image + scan artefact
+    needs: sonarqube
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Installer Gitleaks
+        run: curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | sudo tar -xz -C /usr/local/bin gitleaks
+      - name: Construire l'image Docker
+        run: docker build -t "$IMAGE" .
+      - name: Extraire le contenu de l'artefact (fichiers, ENV, couches)
+        run: |
+          mkdir -p artifact-fs reports
+          cid=$(docker create "$IMAGE")
+          docker cp "$cid:/app" artifact-fs/app
+          docker rm "$cid"
+          docker inspect --format '{{json .Config.Env}}' "$IMAGE" > artifact-fs/image-env.json
+          docker history --no-trunc --format '{{.CreatedBy}}' "$IMAGE" > artifact-fs/image-history.txt
+      - name: Scanner l'artefact produit
+        run: |
+          gitleaks dir artifact-fs --config .gitleaks.toml --redact --verbose --no-banner \
+            --report-format json --report-path reports/gitleaks-artifact.json --exit-code 0
+      - name: Quality Gate - Taux de confidentialité (artefact)
+        run: node scripts/quality-gate.js confidentiality-artifact
+      - name: Exporter l'image pour les jobs de test
+        run: docker save "$IMAGE" | gzip > payflex-image.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: payflex-image
+          path: payflex-image.tar.gz
+          retention-days: 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-build
+          path: reports/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  integration-tests:
+    name: 5. Tests d'intégration (Newman)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Installer Gitleaks
+        run: curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | sudo tar -xz -C /usr/local/bin gitleaks
+      - uses: actions/download-artifact@v8
+        with:
+          name: payflex-image
+      - name: Démarrer l'API dans un conteneur éphémère
+        run: |
+          gunzip -c payflex-image.tar.gz | docker load
+          docker run -d --name payflex-it -p 3000:3000 "$IMAGE"
+          for i in $(seq 1 30); do curl -sf http://localhost:3000/health && exit 0; sleep 1; done
+          echo "::error::L'API ne répond pas" && docker logs payflex-it && exit 1
+      - name: Scénario API Postman / Newman
+        run: |
+          mkdir -p reports
+          npm run test:integration || echo "Newman a signalé des échecs (évalués par le Quality Gate)"
+      - name: Collecter les logs du conteneur
+        if: always()
+        run: mkdir -p reports && docker logs payflex-it > reports/container-integration.log 2>&1
+      - name: Détruire le conteneur éphémère
+        if: always()
+        run: docker rm -f payflex-it
+      - name: Quality Gate - Contrat d'API
+        run: node scripts/quality-gate.js integration
+      - name: Scanner les logs d'exécution
+        run: |
+          gitleaks dir reports/container-integration.log --config .gitleaks.toml --redact --verbose --no-banner \
+            --report-format json --report-path reports/gitleaks-logs.json --exit-code 0
+      - name: Quality Gate - Taux de confidentialité (logs)
+        run: node scripts/quality-gate.js confidentiality-logs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-integration-tests
+          path: reports/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  performance-tests:
+    name: 6. Tests de performance (k6)
+    needs: integration-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: grafana/setup-k6-action@v1
+        with:
+          k6-version: ${{ env.K6_VERSION }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: payflex-image
+      - name: Démarrer l'API dans un conteneur éphémère
+        run: |
+          gunzip -c payflex-image.tar.gz | docker load
+          docker run -d --name payflex-perf -p 3000:3000 "$IMAGE"
+          for i in $(seq 1 30); do curl -sf http://localhost:3000/health && exit 0; sleep 1; done
+          exit 1
+      - name: Tir de charge k6 (20 VU, 45 s, objectifs p95 < 200 ms / erreurs < 1 %)
+        run: |
+          mkdir -p reports
+          k6 run tests/performance/load-test.js || echo "k6 : objectifs non atteints (classification par le Quality Gate)"
+      - name: Détruire le conteneur éphémère
+        if: always()
+        run: docker rm -f payflex-perf
+      - name: Quality Gate - Performance
+        run: node scripts/quality-gate.js performance
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-performance-tests
+          path: reports/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: 7. Déploiement staging
+    needs: performance-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Déployer l'image validée (simulation)
+        run: |
+          echo "Tous les Quality Gates sont validés : déploiement de $IMAGE vers staging"
+          {
+            echo "### 🚀 Déploiement staging effectué"
+            echo ""
+            echo "| Image | Commit | Branche |"
+            echo "| --- | --- | --- |"
+            echo "| \`$IMAGE\` | \`${GITHUB_SHA::7}\` | \`$GITHUB_REF_NAME\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  report:
+    name: 8. Rapport d'analyse & incident
+    needs: [secret-scan, unit-tests, sonarqube, build, integration-tests, performance-tests, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: reports-*
+          merge-multiple: true
+          path: reports
+      - name: Classer les erreurs (critiques / non critiques) et produire le rapport
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/quality-gate.js report
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pipeline-report
+          path: |
+            reports/pipeline-report.md
+            reports/pipeline-report.json
+            reports/incident-report.json
+          if-no-files-found: ignore
